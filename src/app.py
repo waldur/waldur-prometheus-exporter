@@ -80,7 +80,7 @@ class CollectionCycle:
         except UnexpectedStatus as e:
             collector_up.labels(name).set(0)
             logger.error(
-                "Unable to collect metric",
+                "Unable to collect metrics",
                 collector=name,
                 error=str(e),
                 error_type="UnexpectedStatus",
@@ -88,7 +88,7 @@ class CollectionCycle:
         except Exception as e:
             collector_up.labels(name).set(0)
             logger.error(
-                "Unable to collect metric",
+                "Unable to collect metrics",
                 collector=name,
                 error=str(e),
                 error_type=type(e).__name__,
@@ -885,8 +885,7 @@ if __name__ == "__main__":
                     aff_stat.count
                 )
 
-            # ── New metrics: TS 1.1.54 gaps ──────────────────────────────────
-        with cycle.collect("resource_usage_by_customer_*"):
+        with cycle.collect("resource_usage_by_customer"):
             for item in (
                 marketplace_stats_resource_usage_by_customer_list.sync_all(
                     client=client
