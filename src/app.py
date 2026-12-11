@@ -1,4 +1,6 @@
 import os
+from collections.abc import Iterator
+from contextlib import contextmanager
 from time import sleep
 
 import structlog
@@ -52,6 +54,49 @@ logger = structlog.get_logger(__name__)
 
 WALDUR_API_URL = os.environ["WALDUR_API_URL"]
 WALDUR_API_TOKEN = os.environ["WALDUR_API_TOKEN"]
+
+collector_up = Gauge(
+    "waldur_exporter_collector_up",
+    "Whether the collector's last run succeeded (1) or failed (0)",
+    ["collector"],
+)
+
+
+class CollectionCycle:
+    """One pass over the collectors, each isolated from the others' failures.
+
+    A collector that fails keeps its previous values and is reported in
+    waldur_exporter_collector_up; the rest of the cycle still runs.
+    """
+
+    def __init__(self) -> None:
+        self.succeeded = 0
+
+    @contextmanager
+    def collect(self, name: str) -> Iterator[None]:
+        logger.info("Collecting " + name)
+        try:
+            yield
+        except UnexpectedStatus as e:
+            collector_up.labels(name).set(0)
+            logger.error(
+                "Unable to collect metric",
+                collector=name,
+                error=str(e),
+                error_type="UnexpectedStatus",
+            )
+        except Exception as e:
+            collector_up.labels(name).set(0)
+            logger.error(
+                "Unable to collect metric",
+                collector=name,
+                error=str(e),
+                error_type=type(e).__name__,
+                exc_info=True,
+            )
+        else:
+            collector_up.labels(name).set(1)
+            self.succeeded += 1
 
 
 if __name__ == "__main__":
@@ -442,40 +487,45 @@ if __name__ == "__main__":
 
     while True:
         health.touch()
-        try:
-            logger.info("Collecting metrics")
+        logger.info("Collecting metrics")
+        cycle = CollectionCycle()
 
-            logger.info("Collecting users_total")
+        with cycle.collect("users_total"):
             users_total.set(users_count.sync(client=client))
 
-            logger.info("Collecting customers_total")
+        with cycle.collect("customers_total"):
             customers_total.set(customers_count.sync(client=client))
 
-            logger.info("Collecting projects_total")
+        with cycle.collect("projects_total"):
             projects_total.set(projects_count.sync(client=client))
 
-            logger.info("Collecting waldur_owners_users_total")
-            roles = roles_list.sync_all(client=client)
-            if roles:
-                owners_count = [
-                    role.users_count for role in roles if role.name == "CUSTOMER.OWNER"
-                ]
-                if owners_count:
-                    waldur_owners_users_total.set(owners_count[0])
+        with cycle.collect("waldur_owners_users_total"):
+            # Ask for the one role this needs: the client parses every role it
+            # is given into a closed enum of content types, so a role type that
+            # Waldur adds after this client was generated would fail the call.
+            # The filter is a substring match, hence the exact check below.
+            roles = roles_list.sync_all(client=client, name="CUSTOMER.OWNER")
+            owners_count = [
+                role.users_count
+                for role in roles or []
+                if role.name == "CUSTOMER.OWNER"
+            ]
+            if owners_count:
+                waldur_owners_users_total.set(owners_count[0])
 
-            logger.info("Collecting waldur_support_users_total")
+        with cycle.collect("waldur_support_users_total"):
             waldur_support_users_total.set(
                 users_count.sync(client=client, is_support=True, is_active=True)
             )
 
-            logger.info("Collecting waldur_local_users_total")
+        with cycle.collect("waldur_local_users_total"):
             waldur_local_users_total.set(
                 users_count.sync(
                     client=client, registration_method="default", is_active=True
                 )
             )
 
-            logger.info("Collecting organization_project_count")
+        with cycle.collect("organization_project_count"):
             for org_proj in (
                 marketplace_stats_organization_project_count_list.sync_all(
                     client=client
@@ -486,7 +536,7 @@ if __name__ == "__main__":
                     org_proj.abbreviation, org_proj.name, org_proj.uuid
                 ).set(org_proj.count)
 
-            logger.info("Collecting organization_resource_count")
+        with cycle.collect("organization_resource_count"):
             for org_res in (
                 marketplace_stats_organization_resource_count_list.sync_all(
                     client=client
@@ -499,7 +549,7 @@ if __name__ == "__main__":
                     org_res.uuid,
                 ).set(org_res.count)
 
-            logger.info("Collecting organization_members_count")
+        with cycle.collect("organization_members_count"):
             for member_count_stat in (
                 marketplace_stats_customer_member_count_list.sync_all(client=client)
                 or []
@@ -512,7 +562,7 @@ if __name__ == "__main__":
                     member_count_stat.has_resources,
                 ).set(member_count)
 
-            logger.info("Collecting resources_limits")
+        with cycle.collect("resources_limits"):
             for limit in (
                 marketplace_stats_resources_limits_list.sync_all(client=client) or []
             ):
@@ -524,7 +574,7 @@ if __name__ == "__main__":
                     limit.name,
                 ).set(limit.value)
 
-            logger.info("Collecting aggregated_usages")
+        with cycle.collect("aggregated_usages"):
             for usage in (
                 marketplace_stats_component_usages_list.sync_all(client=client) or []
             ):
@@ -536,7 +586,7 @@ if __name__ == "__main__":
                     usage.component_type,
                 ).set(usage.usage)
 
-            logger.info("Collecting component_usages_per_project")
+        with cycle.collect("component_usages_per_project"):
             for proj_usage in (
                 marketplace_stats_component_usages_per_project_list.sync_all(
                     client=client
@@ -548,7 +598,7 @@ if __name__ == "__main__":
                     proj_usage.component_type,
                 ).set(proj_usage.usage)
 
-            logger.info("Collecting aggregated_usages_per_month")
+        with cycle.collect("aggregated_usages_per_month"):
             for monthly_usage in (
                 marketplace_stats_component_usages_per_month_list.sync_all(
                     client=client,
@@ -565,7 +615,7 @@ if __name__ == "__main__":
                     monthly_usage.year,
                 ).set(monthly_usage.usage)
 
-            logger.info("Collecting count_users_of_service_provider")
+        with cycle.collect("count_users_of_service_provider"):
             for sp_user in (
                 marketplace_stats_count_users_of_service_providers_list.sync_all(
                     client=client
@@ -580,7 +630,7 @@ if __name__ == "__main__":
                     sp_user.customer_organization_group_name,
                 ).set(sp_user.count)
 
-            logger.info("Collecting count_projects_of_service_provider")
+        with cycle.collect("count_projects_of_service_provider"):
             for sp_proj in (
                 marketplace_stats_count_projects_of_service_providers_list.sync_all(
                     client=client
@@ -595,7 +645,7 @@ if __name__ == "__main__":
                     sp_proj.customer_organization_group_name,
                 ).set(sp_proj.count)
 
-            logger.info("Collecting count_projects_of_service_provider_grouped_by_oecd")
+        with cycle.collect("count_projects_of_service_provider_grouped_by_oecd"):
             for sp_proj_oecd in (
                 marketplace_stats_count_projects_of_service_providers_grouped_by_oecd_list.sync_all(
                     client=client
@@ -611,7 +661,7 @@ if __name__ == "__main__":
                     sp_proj_oecd.oecd_fos_2007_name,
                 ).set(sp_proj_oecd.count)
 
-            logger.info("Collecting total_cost_of_active_resources_per_offering")
+        with cycle.collect("total_cost_of_active_resources_per_offering"):
             for cost_stat in (
                 marketplace_stats_total_cost_of_active_resources_per_offering_list.sync_all(
                     client=client
@@ -623,7 +673,7 @@ if __name__ == "__main__":
                     cost_stat.offering_name,
                 ).set(cost_stat.cost)
 
-            logger.info("Collecting offerings_counter_stats")
+        with cycle.collect("offerings_counter_stats"):
             for counter in (
                 marketplace_stats_offerings_counter_stats_list.sync_all(client=client)
                 or []
@@ -635,7 +685,7 @@ if __name__ == "__main__":
                     counter.category_title,
                 ).set(counter.count)
 
-            logger.info("Collecting projects_usages_grouped_by_oecd")
+        with cycle.collect("projects_usages_grouped_by_oecd"):
             result = marketplace_stats_projects_usages_grouped_by_oecd_retrieve.sync(
                 client=client
             )
@@ -648,7 +698,7 @@ if __name__ == "__main__":
                         usage_type,
                     ).set(usage)
 
-            logger.info("Collecting projects_limits_grouped_by_oecd")
+        with cycle.collect("projects_limits_grouped_by_oecd"):
             usage_data = (
                 marketplace_stats_projects_limits_grouped_by_oecd_retrieve.sync(
                     client=client
@@ -661,8 +711,7 @@ if __name__ == "__main__":
                         code,
                         limit_name,
                     ).set(limit)
-            logger.info("Collecting projects_usages_grouped_by_industry_flag")
-
+        with cycle.collect("projects_usages_grouped_by_industry_flag"):
             usage_data_proj_by_flag = marketplace_stats_projects_usages_grouped_by_industry_flag_retrieve.sync(
                 client=client
             )
@@ -678,7 +727,7 @@ if __name__ == "__main__":
                         usage_type,
                     ).set(usage)
 
-            logger.info("Collecting projects_limits_grouped_by_industry_flag")
+        with cycle.collect("projects_limits_grouped_by_industry_flag"):
             usage_data = marketplace_stats_projects_limits_grouped_by_industry_flag_retrieve.sync(
                 client=client
             )
@@ -690,7 +739,7 @@ if __name__ == "__main__":
                         limit_name,
                     ).set(limit)
 
-            logger.info("Collecting count_unique_users_connected_with_active_resources")
+        with cycle.collect("count_unique_users_connected_with_active_resources"):
             for unique_user in (
                 marketplace_stats_count_unique_users_connected_with_active_resources_of_service_provider_list.sync_all(
                     client=client
@@ -702,9 +751,8 @@ if __name__ == "__main__":
                     unique_user.customer_name,
                 ).set(unique_user.count_users)
 
+        with cycle.collect("count_active_resources_grouped_by_offering"):
             total_active_resources = 0
-
-            logger.info("Collecting count_active_resources_grouped_by_offering")
             for active_res in (
                 marketplace_stats_count_active_resources_grouped_by_offering_list.sync_all(
                     client=client
@@ -718,11 +766,9 @@ if __name__ == "__main__":
                 ).set(active_res.count)
 
                 total_active_resources += active_res.count
-
-            logger.info("Collecting waldur_marketplace_resources_total")
             waldur_marketplace_resources_total.set(total_active_resources)
 
-            logger.info("Collecting count_active_resources_grouped_by_offering_country")
+        with cycle.collect("count_active_resources_grouped_by_offering_country"):
             for country_res in (
                 marketplace_stats_count_active_resources_grouped_by_offering_country_list.sync_all(
                     client=client
@@ -733,9 +779,7 @@ if __name__ == "__main__":
                     country_res.country,
                 ).set(country_res.count)
 
-            logger.info(
-                "Collecting count_active_resources_grouped_by_organization_group"
-            )
+        with cycle.collect("count_active_resources_grouped_by_organization_group"):
             for group_res in (
                 marketplace_stats_count_active_resources_grouped_by_organization_group_list.sync_all(
                     client=client
@@ -746,7 +790,7 @@ if __name__ == "__main__":
                     group_res.uuid,
                     group_res.name,
                 ).set(group_res.count)
-            logger.info("Collecting count_projects_grouped_by_provider_and_oecd")
+        with cycle.collect("count_projects_grouped_by_provider_and_oecd"):
             for proj_oecd in (
                 marketplace_stats_count_projects_grouped_by_provider_and_oecd_list.sync_all(
                     client=client
@@ -758,9 +802,7 @@ if __name__ == "__main__":
                     proj_oecd.abbreviation,
                     proj_oecd.oecd,
                 ).set(proj_oecd.count)
-            logger.info(
-                "Collecting count_projects_grouped_by_provider_and_industry_flag"
-            )
+        with cycle.collect("count_projects_grouped_by_provider_and_industry_flag"):
             for proj_ind in (
                 marketplace_stats_count_projects_grouped_by_provider_and_industry_flag_list.sync_all(
                     client=client
@@ -774,7 +816,7 @@ if __name__ == "__main__":
                     proj_ind.is_industry,
                 ).set(proj_ind.count)
 
-            logger.info("Collecting resource_provisioning_stats")
+        with cycle.collect("resource_provisioning_stats"):
             for stat in (
                 marketplace_stats_resource_provisioning_stats_list.sync_all(
                     client=client
@@ -805,7 +847,7 @@ if __name__ == "__main__":
                 )
                 avg_pending_duration.labels(*labels).set(stat.avg_pending_duration)
 
-            logger.info("Collecting waldur_user_auth_method_count")
+        with cycle.collect("waldur_user_auth_method_count"):
             for auth_stat in (
                 marketplace_stats_user_auth_method_count_list.sync_all(client=client)
                 or []
@@ -814,7 +856,7 @@ if __name__ == "__main__":
                     auth_stat.count
                 )
 
-            logger.info("Collecting waldur_user_identity_source_count")
+        with cycle.collect("waldur_user_identity_source_count"):
             for identity_stat in (
                 marketplace_stats_user_identity_source_count_list.sync_all(
                     client=client
@@ -825,7 +867,7 @@ if __name__ == "__main__":
                     identity_stat.identity_source
                 ).set(identity_stat.count)
 
-            logger.info("Collecting waldur_user_organization_count")
+        with cycle.collect("waldur_user_organization_count"):
             for org_stat in (
                 marketplace_stats_user_organization_count_list.sync_all(client=client)
                 or []
@@ -834,7 +876,7 @@ if __name__ == "__main__":
                     org_stat.count
                 )
 
-            logger.info("Collecting waldur_user_affiliation_count")
+        with cycle.collect("waldur_user_affiliation_count"):
             for aff_stat in (
                 marketplace_stats_user_affiliation_count_list.sync_all(client=client)
                 or []
@@ -844,7 +886,7 @@ if __name__ == "__main__":
                 )
 
             # ── New metrics: TS 1.1.54 gaps ──────────────────────────────────
-            logger.info("Collecting resource_usage_by_customer_*")
+        with cycle.collect("resource_usage_by_customer_*"):
             for item in (
                 marketplace_stats_resource_usage_by_customer_list.sync_all(
                     client=client
@@ -882,7 +924,7 @@ if __name__ == "__main__":
                         component_type=component_type,
                     ).set(util_pct)
 
-            logger.info("Collecting waldur_user_organization_type_count")
+        with cycle.collect("waldur_user_organization_type_count"):
             for org_type_stat in (
                 marketplace_stats_user_organization_type_count_list.sync_all(
                     client=client
@@ -893,7 +935,7 @@ if __name__ == "__main__":
                     organization_type=org_type_stat.organization_type or "unknown"
                 ).set(org_type_stat.count)
 
-            logger.info("Collecting resource_usage_by_organization_type")
+        with cycle.collect("resource_usage_by_organization_type"):
             for org_usage in (
                 marketplace_stats_resource_usage_by_organization_type_list.sync_all(
                     client=client
@@ -910,7 +952,7 @@ if __name__ == "__main__":
                     component_type=org_usage.component_type,
                 ).set(org_usage.resource_count)
 
-            logger.info("Collecting waldur_user_registration_count")
+        with cycle.collect("waldur_user_registration_count"):
             for reg in users_user_registration_trend_list.sync_all(client=client) or []:
                 parts = reg.month.split("-")
                 year, month = parts[0], parts[1]
@@ -918,7 +960,7 @@ if __name__ == "__main__":
                     reg.count
                 )
 
-            logger.info("Collecting waldur_platform_usage_trend_resource_count")
+        with cycle.collect("waldur_platform_usage_trend_resource_count"):
             for trend in (
                 marketplace_stats_aggregated_usage_trends_list.sync_all(client=client)
                 or []
@@ -927,23 +969,12 @@ if __name__ == "__main__":
                     year=str(trend.year), month=str(trend.month)
                 ).set(trend.resource_count)
 
+        # Ready while any collector works: one failing endpoint shows up in
+        # waldur_exporter_collector_up, not as a pod with no endpoints.
+        if cycle.succeeded:
             health.mark_success()
 
-        except UnexpectedStatus as e:
-            logger.error(
-                "Unable to collect metrics",
-                error=str(e),
-                error_type="UnexpectedStatus",
-            )
-        except Exception as e:
-            logger.error(
-                "Unable to collect metrics",
-                error=str(e),
-                error_type=type(e).__name__,
-                exc_info=True,
-            )
-
-        # Outside the try above: a failing diagnostics call (a token that is
+        # Outside the collection cycle: a failing diagnostics call (a token that is
         # neither staff nor support, a Waldur without Matrix) must neither skip
         # the other metrics nor make the exporter unready.
         matrix.update(client)
